@@ -1,0 +1,13 @@
+<view>
+  <stages />
+  <metrics>
+    <metric key="persistence_contrast_ratio" label="Persistence Contrast (DeltaNet / Full-Attn)" format="0.00x" higher-is-better="true" />
+    <metric key="deltanet_retention_ratio" label="DeltaNet Retention R(d_max/d_min)" format="0.000" higher-is-better="true" />
+    <metric key="full_attn_retention_ratio" label="Full-Attn Retention R(d_max/d_min)" format="0.000" higher-is-better="true" />
+    <metric key="deltanet_mean_null_pct" label="DeltaNet Mean null_pct" format="0.000" higher-is-better="true" />
+    <metric key="full_attn_mean_null_pct" label="Full-Attn Mean null_pct" format="0.000" higher-is-better="true" />
+    <metric key="elapsed_seconds" label="Wall Time" format="0.0 s" higher-is-better="false" />
+  </metrics>
+  <bars group="layer" metric="kl" label="Mean Causal KL by Layer &amp; Attention Type" />
+  <cells row="id" status="status" label="Experiment Probe Matrix" />
+</view>

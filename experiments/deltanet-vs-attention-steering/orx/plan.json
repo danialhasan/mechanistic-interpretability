@@ -1,0 +1,18 @@
+{
+  "run_command": "ORX_RUN=1 python3 probe_persistence.py --smoke-test --orx --out results/smoke_metrics.json",
+  "gpu_run_command": "ORX_RUN=1 python3 probe_persistence.py --model Qwen/Qwen3.5-4B --pairs 14:15,22:23 --n-neurons 16 --n-controls 16 --orx --out results/persistence_metrics.json",
+  "primary_metric": "persistence_contrast_ratio",
+  "direction": "maximize",
+  "stages": [
+    {
+      "id": "exp1_sweep",
+      "label": "Exp 1: Paired Layer Sweep + Null Controls",
+      "unit": "units"
+    },
+    {
+      "id": "exp2_persistence",
+      "label": "Exp 2: Long-Context Persistence & Decay",
+      "unit": "layer-spans"
+    }
+  ]
+}
