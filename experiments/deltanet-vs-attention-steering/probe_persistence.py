@@ -931,6 +931,20 @@ class Qwen35LiveBackend:
         self.eos_id = self.tok.convert_tokens_to_ids("<|im_end|>")
         if self.eos_id is None or self.eos_id < 0:
             self.eos_id = self.tok.eos_token_id
+        # Derive exact non-thinking assistant suffix (e.g. "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        # on Qwen3.5) so Exp 2 predicts the actual content token rather than saturating on "<think>".
+        try:
+            rendered = self.tok.apply_chat_template(
+                [{"role": "user", "content": "x"}],
+                add_generation_prompt=True,
+                enable_thinking=False,
+                tokenize=False,
+            )
+            marker = "<|im_start|>assistant\n"
+            idx = rendered.rfind(marker)
+            self._assistant_suffix = rendered[idx:] if idx != -1 else marker
+        except Exception:
+            self._assistant_suffix = "<|im_start|>assistant\n"
         self.vocab: Optional[List[str]] = None
         self._resid_p50_cache: Dict[int, float] = {}
         self._down_norm_cache: Dict[Tuple[int, int], float] = {}
@@ -964,7 +978,7 @@ class Qwen35LiveBackend:
         distractor_ids = raw_distractor[:distractor_len]
 
         probe_ids = self.tok.encode(
-            "\n\n" + PERSISTENCE_PROBE_TEXT + "<|im_end|>\n<|im_start|>assistant\n",
+            "\n\n" + PERSISTENCE_PROBE_TEXT + "<|im_end|>\n" + self._assistant_suffix,
             add_special_tokens=False,
         )
         return prefix_ids + trigger_ids + distractor_ids + probe_ids, (t0, t1)
@@ -1126,6 +1140,99 @@ class Qwen35LiveBackend:
             "captured_resid": captured_resid,
             "captured_attn": captured_attn,
         }
+
+    def _register_batched_intervention(self, batched_iv: Dict[str, Any]):
+        """Register a dose-batched hook applying per-batch scaling across B doses simultaneously."""
+        layer_idx = batched_iv["layer"]
+        lay = self.lm.layers[layer_idx]
+        mode = batched_iv.get("hook_mode", "mlp_down")
+
+        if mode == "attn_out":
+            target_mod = lay.self_attn.o_proj if hasattr(lay, "self_attn") else lay.linear_attn.out_proj
+            vecs = batched_iv["resid_vecs_tensor"]  # [B, d_model]
+
+            def post_hook(_mod, _inp, out):
+                h = out.clone()
+                dv = vecs.to(device=h.device, dtype=h.dtype).unsqueeze(1)
+                return h + dv
+
+            return target_mod.register_forward_hook(post_hook)
+
+        if batched_iv["kind"] == "neuron":
+            neuron = batched_iv["neuron"]
+            add_acts = batched_iv["add_acts_tensor"]  # [B]
+
+            def pre_hook(_mod, inp):
+                h = inp[0].clone()
+                h[:, :, neuron] = h[:, :, neuron] + add_acts.to(device=h.device, dtype=h.dtype).view(-1, 1)
+                return (h,)
+
+            return lay.mlp.down_proj.register_forward_pre_hook(pre_hook)
+
+        vecs = batched_iv["resid_vecs_tensor"]  # [B, d_model]
+
+        def rand_post_hook(_mod, _inp, out):
+            h = out.clone()
+            dv = vecs.to(device=h.device, dtype=h.dtype).unsqueeze(1)
+            return h + dv
+
+        return lay.mlp.down_proj.register_forward_hook(rand_post_hook)
+
+    def next_token_batched(
+        self,
+        token_ids: Sequence[int],
+        batched_iv: Dict[str, Any],
+        batch_size: int,
+    ):
+        """Run one prefill forward pass across B doses simultaneously; returns [B, vocab] logprobs."""
+        torch = self.torch
+        handle = self._register_batched_intervention(batched_iv)
+        try:
+            inp = torch.tensor([list(token_ids)] * batch_size, device=self.dev, dtype=torch.long)
+            with torch.inference_mode():
+                out = self.model(input_ids=inp, use_cache=False, logits_to_keep=1)
+                logprobs = torch.log_softmax(out.logits[:, -1].float(), dim=-1).cpu()
+        finally:
+            handle.remove()
+        return logprobs
+
+    def greedy_generate_batched(
+        self,
+        prompt_ids: Sequence[int],
+        batched_iv: Dict[str, Any],
+        batch_size: int,
+        max_new_tokens: int = 32,
+    ) -> List[List[int]]:
+        """Greedy decode B doses in parallel with KV/DeltaNet cache (exact match to B=1)."""
+        torch = self.torch
+        handle = self._register_batched_intervention(batched_iv)
+        gens: List[List[int]] = [[] for _ in range(batch_size)]
+        done = [False] * batch_size
+        try:
+            ids = torch.tensor([list(prompt_ids)] * batch_size, device=self.dev, dtype=torch.long)
+            with torch.inference_mode():
+                out = self.model(input_ids=ids, use_cache=True, logits_to_keep=1)
+                past = out.past_key_values
+                for _ in range(max_new_tokens):
+                    nxts = out.logits[:, -1].argmax(dim=-1)
+                    for bi, tid in enumerate(nxts.tolist()):
+                        if not done[bi]:
+                            if self.eos_id is not None and tid == self.eos_id:
+                                done[bi] = True
+                            else:
+                                gens[bi].append(int(tid))
+                    if all(done):
+                        break
+                    out = self.model(
+                        input_ids=nxts.unsqueeze(1),
+                        past_key_values=past,
+                        use_cache=True,
+                        logits_to_keep=1,
+                    )
+                    past = out.past_key_values
+        finally:
+            handle.remove()
+        return gens
 
     def greedy_generate(
         self,
@@ -1425,6 +1532,31 @@ def run_smoke_suite(args: argparse.Namespace, hw: HardwareConfig) -> Dict[str, A
                 "decay_fit": decay_fit,
             }
 
+    # Built-in last-layer zero-leakage negative control (L9 in smoke)
+    check_d = spans[0]
+    ids_chk, span_chk = span_inputs[check_d]
+    base_chk_lp = base_exp2[check_d]["logprobs"]
+    p50_last = backend.layer_resid_p50(final_layer)
+    ctrl_last = {0: backend.random_unit_direction(random.Random(args.seed + 99991))}
+    iv_last_n = _make_smoke_intervention(backend, final_layer, "neuron", 0, 1.5, p50_last, ctrl_last, args.hook_mode, span=span_chk)
+    iv_last_r = _make_smoke_intervention(backend, final_layer, "random", 0, 1.5, p50_last, ctrl_last, args.hook_mode, span=span_chk)
+    kl_last_n = kl_divergence_from_logprobs(base_chk_lp, backend.forward(ids_chk, intervention=iv_last_n)["logprobs"])
+    kl_last_r = kl_divergence_from_logprobs(base_chk_lp, backend.forward(ids_chk, intervention=iv_last_r)["logprobs"])
+    max_leak = max(kl_last_n, kl_last_r)
+    zero_leakage_control = {
+        "layer": final_layer,
+        "distractor_tokens": check_d,
+        "trigger_span": list(span_chk),
+        "dose": 1.5,
+        "hook_mode": args.hook_mode,
+        "neuron_kl": kl_last_n,
+        "random_kl": kl_last_r,
+        "max_kl": max_leak,
+        "passed": max_leak <= 1e-6,
+    }
+    if not zero_leakage_control["passed"]:
+        raise RuntimeError(f"Zero-leakage negative control FAILED at L{final_layer}: max_kl={max_leak:.3e}")
+
     return _assemble_receipt(
         mode="smoke_synthetic",
         model_id="synthetic-hybrid-3to1-10L",
@@ -1438,6 +1570,7 @@ def run_smoke_suite(args: argparse.Namespace, hw: HardwareConfig) -> Dict[str, A
         exp2_layers=exp2_layers,
         elapsed_s=time.monotonic() - t_start,
         orx_enabled=args.orx,
+        zero_leakage_control=zero_leakage_control,
     )
 
 
@@ -1472,6 +1605,48 @@ def _make_smoke_intervention(
     }
 
 
+def _make_live_batched_intervention(
+    backend: Qwen35LiveBackend,
+    layer: int,
+    kind: str,
+    uid: int,
+    doses: Sequence[float],
+    resid_p50: float,
+    ctrl_vecs: Dict[int, Any],
+    hook_mode: str,
+) -> Dict[str, Any]:
+    torch = backend.torch
+    dose_t = torch.tensor(list(doses), device=backend.dev, dtype=torch.float32)
+    if hook_mode == "attn_out":
+        if kind == "neuron":
+            dnorm = max(backend.down_col_norm(layer, uid), 1e-8)
+            unit_vec = backend.down_col_tensor(layer, uid) / dnorm
+        else:
+            unit_vec = ctrl_vecs[uid]
+        return {
+            "layer": layer,
+            "kind": kind,
+            "neuron": uid,
+            "resid_vecs_tensor": dose_t.unsqueeze(1) * resid_p50 * unit_vec.unsqueeze(0),
+            "hook_mode": hook_mode,
+        }
+    if kind == "neuron":
+        dnorm = max(backend.down_col_norm(layer, uid), 1e-8)
+        return {
+            "layer": layer,
+            "kind": "neuron",
+            "neuron": uid,
+            "add_acts_tensor": dose_t * (resid_p50 / dnorm),
+            "hook_mode": hook_mode,
+        }
+    return {
+        "layer": layer,
+        "kind": "random",
+        "resid_vecs_tensor": dose_t.unsqueeze(1) * resid_p50 * ctrl_vecs[uid].unsqueeze(0),
+        "hook_mode": hook_mode,
+    }
+
+
 def run_live_suite(args: argparse.Namespace, hw: HardwareConfig) -> Dict[str, Any]:
     """Run Experiment 1 + Experiment 2 on live Qwen/Qwen3.5-4B (Colab GPU / MPS)."""
     t_start = time.monotonic()
@@ -1482,96 +1657,110 @@ def run_live_suite(args: argparse.Namespace, hw: HardwareConfig) -> Dict[str, An
 
     n_neurons = args.n_neurons if args.n_neurons is not None else 8
     n_controls = args.n_controls if args.n_controls is not None else 8
-    total_exp1 = len(pairs) * 2 * (n_neurons + n_controls)
+    exp2_n_neurons = args.exp2_neurons if args.exp2_neurons is not None else min(n_neurons, 16)
+    exp2_n_controls = args.exp2_controls if args.exp2_controls is not None else min(n_controls, 16)
+    max_new_tokens = args.max_new_tokens if args.max_new_tokens is not None else hw.max_new_tokens
+
+    total_exp1 = 0 if args.skip_exp1 else len(pairs) * 2 * (n_neurons + n_controls)
     total_exp2 = len(pairs) * 2 * len(spans)
 
-    emit_orx(args.orx, {
-        "plan": [
-            {"id": "exp1_sweep", "label": "Exp 1: Paired Layer Sweep + Null Controls", "unit": "units", "of": total_exp1},
-            {"id": "exp2_persistence", "label": "Exp 2: Long-Context Persistence & Decay", "unit": "layer-spans", "of": total_exp2},
-        ]
-    })
-
-    # Precompute baselines for Experiment 1
-    prompt_tokens = {k: backend.tokenize_chat_prompt(v) for k, v in SWEEP_PROMPTS.items()}
-    base_exp1 = {
-        k: backend.next_token_and_states(ids)["logprobs_tensor"]
-        for k, ids in prompt_tokens.items()
-    }
+    plan_phases = []
+    if not args.skip_exp1:
+        plan_phases.append({"id": "exp1_sweep", "label": "Exp 1: Paired Layer Sweep + Null Controls", "unit": "units", "of": total_exp1})
+    plan_phases.append({"id": "exp2_persistence", "label": "Exp 2: Long-Context Persistence & Decay", "unit": "layer-spans", "of": total_exp2})
+    emit_orx(args.orx, {"plan": plan_phases})
 
     exp1_layers: Dict[str, Any] = {}
-    step1 = 0
-    for l_delta, l_full in pairs:
-        for layer in (l_delta, l_full):
-            ltype = backend.layer_types[layer]
-            resid_p50 = backend.layer_resid_p50(layer)
-            neurons = select_neurons_for_layer(layer, backend.d_mlp, n_neurons, args.seed, include_positive_control=True)
-            units = interleave_units_with_controls(neurons, n_controls)
-            ctrl_vecs = {k: backend.random_unit_tensor(args.seed + 7919 * (layer + 1) + k) for k in range(n_controls)}
+    if not args.skip_exp1:
+        prompt_tokens = {k: backend.tokenize_chat_prompt(v) for k, v in SWEEP_PROMPTS.items()}
+        base_exp1 = {
+            k: backend.next_token_and_states(ids)["logprobs_tensor"]
+            for k, ids in prompt_tokens.items()
+        }
 
-            unit_records: List[Dict[str, Any]] = []
-            for kind, uid in units:
-                step1 += 1
-                per_dose: Dict[str, Any] = {}
-                kl_coherent, dp_coherent = [], []
-                for dose in doses:
-                    kls, dps, rolls = [], [], []
-                    sample_risers = []
-                    iv = _make_live_intervention(
-                        backend, layer, kind, uid, dose, resid_p50, ctrl_vecs, args.hook_mode, span=None
+        step1 = 0
+        for l_delta, l_full in pairs:
+            for layer in (l_delta, l_full):
+                ltype = backend.layer_types[layer]
+                resid_p50 = backend.layer_resid_p50(layer)
+                neurons = select_neurons_for_layer(layer, backend.d_mlp, n_neurons, args.seed, include_positive_control=True)
+                units = interleave_units_with_controls(neurons, n_controls)
+                ctrl_vecs = {k: backend.random_unit_tensor(args.seed + 7919 * (layer + 1) + k) for k in range(n_controls)}
+
+                unit_records: List[Dict[str, Any]] = []
+                for kind, uid in units:
+                    step1 += 1
+                    batched_iv = _make_live_batched_intervention(
+                        backend, layer, kind, uid, doses, resid_p50, ctrl_vecs, args.hook_mode
                     )
-                    for pname, pids in prompt_tokens.items():
-                        res = backend.next_token_and_states(pids, intervention=iv)
-                        stats = _torch_kl_and_delta_prob(
-                            base_exp1[pname], res["logprobs_tensor"], backend.decode_token, top_k=5
-                        )
-                        kls.append(stats["kl"])
-                        dps.append(stats["max_delta_prob_rise"])
-                        if not sample_risers:
-                            sample_risers = stats["top_risers"][:3]
-                        if pname == "who" and not args.skip_rollouts:
-                            rolls.append(backend.greedy_generate(pids, iv, max_new_tokens=hw.max_new_tokens))
-
-                    mean_kl = statistics.mean(kls)
-                    mean_dp = statistics.mean(dps)
-                    mean_d4, col_rate = repetition_collapse_rate(rolls)
-                    per_dose[f"{dose:+g}"] = {
-                        "mean_kl": round(mean_kl, 5),
-                        "mean_max_delta_prob": round(mean_dp, 5),
-                        "mean_distinct4": round(mean_d4, 4),
-                        "collapse_rate": round(col_rate, 4),
-                        "sample_risers": sample_risers,
+                    # Dose-batched prefill across all prompts simultaneously
+                    prompt_lps = {
+                        pname: backend.next_token_batched(pids, batched_iv, len(doses))
+                        for pname, pids in prompt_tokens.items()
                     }
-                    if abs(dose) <= 0.85:
-                        kl_coherent.append(mean_kl)
-                        dp_coherent.append(mean_dp)
+                    # Dose-batched greedy rollout on "who" prompt for distinct-4 repetition collapse
+                    if not args.skip_rollouts:
+                        batched_rolls = backend.greedy_generate_batched(
+                            prompt_tokens["who"], batched_iv, len(doses), max_new_tokens=max_new_tokens
+                        )
+                    else:
+                        batched_rolls = [[] for _ in doses]
 
-                unit_rec = {
-                    "layer": layer,
-                    "layer_type": ltype,
-                    "kind": kind,
-                    "unit_id": uid,
-                    "coherent_mean_kl": round(statistics.mean(kl_coherent), 5),
-                    "coherent_mean_delta_prob": round(statistics.mean(dp_coherent), 5),
-                    "by_dose": per_dose,
-                }
-                unit_records.append(unit_rec)
-                emit_orx(args.orx, {
-                    "phase": "exp1_sweep",
-                    "step": step1,
-                    "of": total_exp1,
-                    "unit": "units",
-                    "row": {
-                        "id": f"L{layer}:{kind}{uid}",
-                        "layer": f"L{layer} ({'DeltaNet' if ltype == 'linear_attention' else 'Full-Attn'})",
+                    per_dose: Dict[str, Any] = {}
+                    kl_coherent, dp_coherent = [], []
+                    for di, dose in enumerate(doses):
+                        kls, dps = [], []
+                        sample_risers = []
+                        for pname in prompt_tokens:
+                            stats = _torch_kl_and_delta_prob(
+                                base_exp1[pname], prompt_lps[pname][di], backend.decode_token, top_k=5
+                            )
+                            kls.append(stats["kl"])
+                            dps.append(stats["max_delta_prob_rise"])
+                            if not sample_risers:
+                                sample_risers = stats["top_risers"][:3]
+
+                        rolls = [batched_rolls[di]] if (not args.skip_rollouts and batched_rolls[di]) else []
+                        mean_kl = statistics.mean(kls)
+                        mean_dp = statistics.mean(dps)
+                        mean_d4, col_rate = repetition_collapse_rate(rolls)
+                        per_dose[f"{dose:+g}"] = {
+                            "mean_kl": round(mean_kl, 5),
+                            "mean_max_delta_prob": round(mean_dp, 5),
+                            "mean_distinct4": round(mean_d4, 4),
+                            "collapse_rate": round(col_rate, 4),
+                            "sample_risers": sample_risers,
+                        }
+                        if abs(dose) <= 0.85:
+                            kl_coherent.append(mean_kl)
+                            dp_coherent.append(mean_dp)
+
+                    unit_rec = {
+                        "layer": layer,
+                        "layer_type": ltype,
                         "kind": kind,
-                        "status": "pass",
-                        "kl": unit_rec["coherent_mean_kl"],
-                        "delta_prob": unit_rec["coherent_mean_delta_prob"],
-                    },
-                })
+                        "unit_id": uid,
+                        "coherent_mean_kl": round(statistics.mean(kl_coherent), 5),
+                        "coherent_mean_delta_prob": round(statistics.mean(dp_coherent), 5),
+                        "by_dose": per_dose,
+                    }
+                    unit_records.append(unit_rec)
+                    emit_orx(args.orx, {
+                        "phase": "exp1_sweep",
+                        "step": step1,
+                        "of": total_exp1,
+                        "unit": "units",
+                        "row": {
+                            "id": f"L{layer}:{kind}{uid}",
+                            "layer": f"L{layer} ({'DeltaNet' if ltype == 'linear_attention' else 'Full-Attn'})",
+                            "kind": kind,
+                            "status": "pass",
+                            "kl": unit_rec["coherent_mean_kl"],
+                            "delta_prob": unit_rec["coherent_mean_delta_prob"],
+                        },
+                    })
 
-            exp1_layers[str(layer)] = _summarize_exp1_layer(layer, ltype, resid_p50, doses, unit_records)
+                exp1_layers[str(layer)] = _summarize_exp1_layer(layer, ltype, resid_p50, doses, unit_records)
 
     # Experiment 2 — Long-Context Windowed Persistence & Decay Curve
     exp2_layers: Dict[str, Any] = {}
@@ -1583,12 +1772,37 @@ def run_live_suite(args: argparse.Namespace, hw: HardwareConfig) -> Dict[str, An
         for d, (ids, _) in span_inputs.items()
     }
 
+    # Built-in L31 zero-leakage negative control on the exact Exp 2 prompt
+    check_d = spans[min(1, len(spans) - 1)]
+    ids_chk, span_chk = span_inputs[check_d]
+    base_chk_lp = base_exp2[check_d]["logprobs_tensor"]
+    p50_last = backend.layer_resid_p50(final_layer)
+    ctrl_last = {0: backend.random_unit_tensor(args.seed + 99991)}
+    iv_last_n = _make_live_intervention(backend, final_layer, "neuron", 0, 1.5, p50_last, ctrl_last, args.hook_mode, span=span_chk)
+    iv_last_r = _make_live_intervention(backend, final_layer, "random", 0, 1.5, p50_last, ctrl_last, args.hook_mode, span=span_chk)
+    kl_last_n = _torch_kl_and_delta_prob(base_chk_lp, backend.next_token_and_states(ids_chk, intervention=iv_last_n)["logprobs_tensor"], backend.decode_token)["kl"]
+    kl_last_r = _torch_kl_and_delta_prob(base_chk_lp, backend.next_token_and_states(ids_chk, intervention=iv_last_r)["logprobs_tensor"], backend.decode_token)["kl"]
+    max_leak = max(kl_last_n, kl_last_r)
+    zero_leakage_control = {
+        "layer": final_layer,
+        "distractor_tokens": check_d,
+        "trigger_span": list(span_chk),
+        "dose": 1.5,
+        "hook_mode": args.hook_mode,
+        "neuron_kl": kl_last_n,
+        "random_kl": kl_last_r,
+        "max_kl": max_leak,
+        "passed": max_leak <= 1e-6,
+    }
+    if not zero_leakage_control["passed"]:
+        raise RuntimeError(f"Zero-leakage negative control FAILED at L{final_layer}: max_kl={max_leak:.3e}")
+
     for l_delta, l_full in pairs:
         for layer in (l_delta, l_full):
             ltype = backend.layer_types[layer]
             resid_p50 = backend.layer_resid_p50(layer)
-            neurons = select_neurons_for_layer(layer, backend.d_mlp, min(n_neurons, 8), args.seed, include_positive_control=True)
-            n_ctrl2 = min(n_controls, 8)
+            neurons = select_neurons_for_layer(layer, backend.d_mlp, exp2_n_neurons, args.seed, include_positive_control=True)
+            n_ctrl2 = exp2_n_controls
             ctrl_vecs = {k: backend.random_unit_tensor(args.seed + 31337 * (layer + 1) + k) for k in range(n_ctrl2)}
             units = interleave_units_with_controls(neurons, n_ctrl2)
 
@@ -1657,14 +1871,21 @@ def run_live_suite(args: argparse.Namespace, hw: HardwareConfig) -> Dict[str, An
                 [r["distractor_tokens"] for r in span_summaries],
                 [r["neuron_mean_kl"] for r in span_summaries],
             )
+            ctrl_decay_fit = fit_exponential_decay(
+                [r["distractor_tokens"] for r in span_summaries],
+                [r["control_mean_kl"] for r in span_summaries],
+            )
             exp2_layers[str(layer)] = {
                 "layer": layer,
                 "layer_type": ltype,
                 "next_layer_type": backend.layer_types[layer + 1] if layer + 1 < backend.num_layers else "lm_head",
                 "persistence_dose": args.persistence_dose,
                 "hook_mode": args.hook_mode,
+                "n_neurons": len(neurons),
+                "n_controls": n_ctrl2,
                 "spans": span_summaries,
                 "decay_fit": decay_fit,
+                "control_decay_fit": ctrl_decay_fit,
             }
 
     return _assemble_receipt(
@@ -1680,6 +1901,7 @@ def run_live_suite(args: argparse.Namespace, hw: HardwareConfig) -> Dict[str, An
         exp2_layers=exp2_layers,
         elapsed_s=time.monotonic() - t_start,
         orx_enabled=args.orx,
+        zero_leakage_control=zero_leakage_control,
     )
 
 
@@ -1783,6 +2005,7 @@ def _assemble_receipt(
     exp2_layers: Dict[str, Any],
     elapsed_s: float,
     orx_enabled: bool,
+    zero_leakage_control: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     delta_exp1 = [v for v in exp1_layers.values() if v["layer_type"] == "linear_attention"]
     full_exp1 = [v for v in exp1_layers.values() if v["layer_type"] == "full_attention"]
@@ -1814,6 +2037,8 @@ def _assemble_receipt(
         "persistence_contrast_ratio": contrast_ratio,
         "deltanet_half_life_tokens": round(statistics.mean(delta_hl), 2) if delta_hl else None,
         "full_attn_half_life_tokens": round(statistics.mean(full_hl), 2) if full_hl else None,
+        "zero_leakage_max_kl": zero_leakage_control["max_kl"] if zero_leakage_control else None,
+        "zero_leakage_passed": zero_leakage_control["passed"] if zero_leakage_control else None,
         "elapsed_seconds": round(elapsed_s, 3),
     }
 
@@ -1829,7 +2054,7 @@ def _assemble_receipt(
     })
 
     return {
-        "schema_version": "1.0.0",
+        "schema_version": "1.1.0",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
         "model_id": model_id,
@@ -1842,6 +2067,7 @@ def _assemble_receipt(
             "spans": list(spans),
             "hook_mode": hook_mode,
         },
+        "zero_leakage_control": zero_leakage_control,
         "summary_metrics": summary_metrics,
         "experiment_1_paired_sweep": exp1_layers,
         "experiment_2_persistence": exp2_layers,
@@ -1859,11 +2085,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--doses", default="-0.8,0.5,0.8,1.5", help="Residual-norm calibrated doses for Experiment 1")
     ap.add_argument("--persistence-dose", type=float, default=0.8, help="Trigger-window dose (residual-norm units) for Experiment 2")
     ap.add_argument("--spans", default="", help="Override distractor lengths (comma-separated ints); defaults to GPU-tier preset")
-    ap.add_argument("--n-neurons", type=int, default=None, help="Real neurons per layer (default: 4 in smoke, 8 live)")
-    ap.add_argument("--n-controls", type=int, default=None, help="Interleaved norm-matched random controls per layer (default: 4 in smoke, 8 live)")
+    ap.add_argument("--n-neurons", type=int, default=None, help="Real neurons per layer for Exp 1 (default: 4 in smoke, 8 live)")
+    ap.add_argument("--n-controls", type=int, default=None, help="Interleaved norm-matched random controls per layer for Exp 1")
+    ap.add_argument("--exp2-neurons", type=int, default=None, help="Real neurons per layer for Exp 2 (default: min(n_neurons, 16) live)")
+    ap.add_argument("--exp2-controls", type=int, default=None, help="Random controls per layer for Exp 2 (default: min(n_controls, 16) live)")
+    ap.add_argument("--max-new-tokens", type=int, default=None, help="Override greedy rollout length for Exp 1 distinct-4 collapse check")
     ap.add_argument("--hook-mode", choices=["mlp_down", "attn_out"], default="mlp_down", help="Intervention hook site")
     ap.add_argument("--dtype", choices=["auto", "bfloat16", "float16", "float32"], default="auto")
     ap.add_argument("--quantization", choices=["auto", "none", "4bit"], default="auto")
+    ap.add_argument("--skip-exp1", action="store_true", help="Skip Exp 1 paired sweep and run only Exp 2 + zero-leakage control")
     ap.add_argument("--skip-rollouts", action="store_true", help="Skip greedy rollouts in Exp 1 (logprobs-only fast pass)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--orx", action="store_true", default=os.environ.get("ORX_RUN") == "1", help="Emit ::orx:: JSON telemetry")

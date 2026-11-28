@@ -121,7 +121,14 @@ def render_persistence_decay_svg(receipt: Dict[str, Any]) -> str:
         dps = [float(s["neuron_mean_max_delta_prob"]) for s in spans]
         ret = entry.get("decay_fit", {}).get("retention_ratio", 0.0)
         hl = entry.get("decay_fit", {}).get("half_life_tokens")
-        hl_txt = f"t½={hl:.0f}" if hl is not None else "t½=∞"
+        if hl is None:
+            hl_txt = "t½=∞"
+        elif hl > 100_000:
+            hl_txt = "t½>100k"
+        elif hl >= 10_000:
+            hl_txt = f"t½={hl / 1000.0:.1f}k"
+        else:
+            hl_txt = f"t½={hl:.0f}"
         series.append({
             "label": f"L{entry['layer']} {short_kind} (R={ret:.2f}, {hl_txt})",
             "layer_type": ltype,
@@ -452,12 +459,22 @@ def maybe_render_pngs(receipt: Dict[str, Any], out_dir: Path) -> List[Path]:
             (ax2, "B. Peak Next-Token Shift max Δprob(L, d)", "max (P_steered − P_base)"),
         ):
             ax.set_xscale("log", base=2)
+            all_xs = sorted({s["distractor_tokens"] for e in exp2.values() for s in e["spans"]})
+            ax.set_xticks(all_xs)
+            ax.set_xticklabels([str(v) for v in all_xs])
+            ymin, ymax = ax.get_ylim()
+            ax.set_ylim(0.0, ymax * 1.15)
             ax.set_title(title, fontsize=11, fontweight="bold")
             ax.set_xlabel("Neutral Distractor Length d (tokens)")
             ax.set_ylabel(yl)
             ax.grid(True, linestyle=":", alpha=0.5)
-        ax1.legend(frameon=False, fontsize=8.5)
-        fig.suptitle(f"Steering Persistence Across Hybrid Layers ({receipt.get('model_id')})", fontweight="bold")
+        ax1.legend(frameon=False, fontsize=8.5, loc="upper right")
+        ax2.legend(frameon=False, fontsize=8.5, loc="upper right")
+        hook_mode = receipt.get("config", {}).get("hook_mode", "mlp_down")
+        fig.suptitle(
+            f"Steering Persistence Across Hybrid Layers ({receipt.get('model_id')} | {hook_mode})",
+            fontweight="bold",
+        )
         fig.tight_layout()
         p1 = out_dir / "persistence_decay.png"
         fig.savefig(p1, dpi=220)
@@ -481,8 +498,9 @@ def maybe_render_pngs(receipt: Dict[str, Any], out_dir: Path) -> List[Path]:
         ax1.axhline(0.5, linestyle="--", color=PALETTE["control"], linewidth=1.0)
         ax1.set_xticks(x)
         ax1.set_xticklabels(labels)
-        ax1.set_ylim(0, 1.08)
+        ax1.set_ylim(0, 1.12)
         ax1.set_title("A. Causal Lift Above Interleaved Random Controls", fontsize=11, fontweight="bold")
+        ax1.legend(frameon=False, fontsize=8.5, loc="upper left")
         ax1.grid(True, axis="y", linestyle=":", alpha=0.5)
 
         doses = [f"{float(d):+g}" for d in receipt.get("config", {}).get("doses", [-0.8, 0.5, 0.8, 1.5])]
@@ -517,13 +535,15 @@ def generate_plots(input_path: Path, out_dir: Path, emit_png: bool = True) -> Li
     out_dir.mkdir(parents=True, exist_ok=True)
     written: List[Path] = []
 
-    p_decay = out_dir / "persistence_decay.svg"
-    p_decay.write_text(render_persistence_decay_svg(receipt), encoding="utf-8")
-    written.append(p_decay)
+    if receipt.get("experiment_2_persistence"):
+        p_decay = out_dir / "persistence_decay.svg"
+        p_decay.write_text(render_persistence_decay_svg(receipt), encoding="utf-8")
+        written.append(p_decay)
 
-    p_lift = out_dir / "layer_type_null_lift.svg"
-    p_lift.write_text(render_layer_null_lift_svg(receipt), encoding="utf-8")
-    written.append(p_lift)
+    if receipt.get("experiment_1_paired_sweep"):
+        p_lift = out_dir / "layer_type_null_lift.svg"
+        p_lift.write_text(render_layer_null_lift_svg(receipt), encoding="utf-8")
+        written.append(p_lift)
 
     if emit_png:
         written.extend(maybe_render_pngs(receipt, out_dir))

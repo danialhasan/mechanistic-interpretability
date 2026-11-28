@@ -157,12 +157,15 @@ class TestSmokeEndToEnd(unittest.TestCase):
             self.assertIn("plan", payloads[0])
             self.assertIn("m", payloads[-1])
 
-            # Validate receipt schema
+            # Validate receipt schema & built-in last-layer zero-leakage control
             receipt = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(receipt["mode"], "smoke_synthetic")
             self.assertEqual(receipt["qwen35_4b_reference_arch"]["num_hidden_layers"], 32)
             self.assertEqual(set(receipt["experiment_1_paired_sweep"].keys()), {"2", "3", "6", "7"})
             self.assertEqual(set(receipt["experiment_2_persistence"].keys()), {"2", "3", "6", "7"})
+            zlc = receipt["zero_leakage_control"]
+            self.assertTrue(zlc["passed"])
+            self.assertAlmostEqual(zlc["max_kl"], 0.0, places=10)
 
             # Validate SVG plot generation
             written = plot_results.generate_plots(out_json, plots_dir, emit_png=False)
