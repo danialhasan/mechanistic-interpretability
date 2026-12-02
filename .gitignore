@@ -8,3 +8,5 @@ __pycache__/
 *.safetensors
 *.log
 results/
+!experiments/character-count-manifolds/results/
+!experiments/character-count-manifolds/results/*.json

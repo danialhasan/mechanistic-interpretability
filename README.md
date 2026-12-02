@@ -58,6 +58,7 @@ python3 plot_results.py --input results/persistence_metrics.json --out-dir resul
 
 ## Contents
 
+- [experiments/character-count-manifolds/](experiments/character-count-manifolds/) : Independent live-silicon replication of Simplex (Dec 2026) *"What does it take to find a feature manifold?"* (Apple MPS toy line-wrap theory, 1B-token Gemma-2-9B L11 SAE 5-metric Leiden clustering, `Qwen/Qwen3-8B-Base` A100 hex periodic manifold & hard top-50 PC causal falsification) plus original 72-visit looped-depth extension on `thinkingmachines/TML-d24-varloop-research` discovering **Task-Selective Recurrence** (prose Pass-1 fixed point vs. 2.8x growing Hex Period-8 clockwork).
 - [experiments/deltanet-vs-attention-steering/](experiments/deltanet-vs-attention-steering/) — Colab-ready Qwen 3.5 Gated DeltaNet vs Full-Attention steering persistence suite (`probe_persistence.py`, `plot_results.py`, 1-click Colab notebook, OpenResearch `orx/` spec, unit tests, and research log).
 - [notes/neuron-explorer-patterns.md](notes/neuron-explorer-patterns.md) — Architectural distillation of [`lyramakesmusic/neuron-explorer`](https://github.com/lyramakesmusic/neuron-explorer) (steering-first 3D workbench for `Qwen3.5-4B`), Apple Silicon MPS feasibility notes, and five reusable Instrument-as-MCP + falsification methodology patterns for autonomous research loops.
 

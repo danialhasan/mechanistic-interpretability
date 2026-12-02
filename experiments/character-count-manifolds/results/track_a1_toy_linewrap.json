@@ -1,0 +1,71 @@
+{
+  "experiment": "track_a1_toy_linewrap_theory",
+  "device": "mps",
+  "elapsed_s": 128.7,
+  "n_steps": 1200,
+  "final_train_loss": 1.8756,
+  "theoretical_word_entropy_ln7": 1.9459,
+  "eval_newline_prob_at_line_end": 0.8051,
+  "eval_newline_prob_midline": 0.0039,
+  "n_valid_cells": 5016,
+  "min_tokens_per_cell": 31,
+  "median_tokens_per_cell": 80,
+  "layer_metrics": [
+    {
+      "layer": 0,
+      "r2_theory_first_nl_pc3_from_act": 0.0661,
+      "r2_theory_all_nl_pc3_from_act": 0.0298,
+      "r2_act_pc3_from_theory_all_nl": 0.6181,
+      "r2_act_pc3_from_linear_cwr": 0.8888,
+      "linear_probe_r2": {
+        "c": 0.4551,
+        "w": 0.9684,
+        "r": 0.1929
+      },
+      "shuffled_null_r2_mean": 0.0064,
+      "shuffled_null_r2_p95": 0.0078
+    },
+    {
+      "layer": 1,
+      "r2_theory_first_nl_pc3_from_act": 0.2094,
+      "r2_theory_all_nl_pc3_from_act": 0.1591,
+      "r2_act_pc3_from_theory_all_nl": 0.513,
+      "r2_act_pc3_from_linear_cwr": 0.9065,
+      "linear_probe_r2": {
+        "c": 0.9337,
+        "w": 0.9878,
+        "r": 0.8765
+      },
+      "shuffled_null_r2_mean": 0.0065,
+      "shuffled_null_r2_p95": 0.0082
+    },
+    {
+      "layer": 2,
+      "r2_theory_first_nl_pc3_from_act": 0.336,
+      "r2_theory_all_nl_pc3_from_act": 0.2765,
+      "r2_act_pc3_from_theory_all_nl": 0.7386,
+      "r2_act_pc3_from_linear_cwr": 0.9514,
+      "linear_probe_r2": {
+        "c": 0.9917,
+        "w": 0.9961,
+        "r": 0.9873
+      },
+      "shuffled_null_r2_mean": 0.0062,
+      "shuffled_null_r2_p95": 0.008
+    },
+    {
+      "layer": 3,
+      "r2_theory_first_nl_pc3_from_act": 0.8879,
+      "r2_theory_all_nl_pc3_from_act": 0.8447,
+      "r2_act_pc3_from_theory_all_nl": 0.9333,
+      "r2_act_pc3_from_linear_cwr": 0.8638,
+      "linear_probe_r2": {
+        "c": 0.9947,
+        "w": 0.9979,
+        "r": 0.9948
+      },
+      "shuffled_null_r2_mean": 0.0065,
+      "shuffled_null_r2_p95": 0.0074
+    }
+  ]
+}
